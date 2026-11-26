@@ -496,15 +496,6 @@ async function doDownload(urls, destination) {
   return data;
 }
 
-async function doDownloadSelected(paths) {
-  const resp = await api.fetchApi("/kotari/download_selected", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paths }),
-  });
-  return await resp.json();
-}
-
 async function doGitClone(repoUrl, destination, branch) {
   const data = await apiFetch("/kotari/git_clone", {
     method: "POST",
@@ -928,19 +919,18 @@ function bindEvents() {
     if (names.length === 0) return;
     const paths = names.map((n) => state.currentPath + "/" + n);
     setStatus(`Preparing ${names.length} file(s)...`);
-    const result = await doDownloadSelected(paths);
-    if (result.error) {
-      setStatus(result.error, "error");
-      return;
-    }
-    // Download the zip via the same export route
     const resp = await api.fetchApi("/kotari/download_selected", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paths }),
     });
     if (!resp.ok) {
-      setStatus(`Download failed (HTTP ${resp.status})`, "error");
+      try {
+        const errData = await resp.json();
+        setStatus(errData.error || `Download failed (HTTP ${resp.status})`, "error");
+      } catch (_e) {
+        setStatus(`Download failed (HTTP ${resp.status})`, "error");
+      }
       return;
     }
     const blob = await resp.blob();
