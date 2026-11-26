@@ -47,6 +47,11 @@ const STYLE = `
   white-space: nowrap;
 }
 .kotari-quick-nav button:hover { background: #4a4a4a; color: #fff; }
+.kotari-quick-nav button.add-nav {
+  background: #2f3f5f;
+  border-style: dashed;
+  color: #9db4e8;
+}
 
 /* Path bar */
 .kotari-path-bar {
@@ -72,6 +77,7 @@ const STYLE = `
   display: flex;
   gap: 4px;
   margin-bottom: 6px;
+  flex-wrap: wrap;
 }
 .kotari-btn {
   padding: 4px 10px;
@@ -84,6 +90,7 @@ const STYLE = `
   white-space: nowrap;
 }
 .kotari-btn:hover { background: #4a4a4a; color: #fff; }
+.kotari-btn:disabled { opacity: 0.5; cursor: default; }
 .kotari-btn-primary {
   background: #4a6fa5;
   border-color: #5a80b6;
@@ -132,6 +139,13 @@ const STYLE = `
 }
 .kotari-file-item:hover { background: #353535; }
 .kotari-file-item.selected { background: #3a4a6a; }
+.kotari-check {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  cursor: pointer;
+  accent-color: #5b8cde;
+}
 .kotari-file-icon { font-size: 16px; flex-shrink: 0; width: 20px; text-align: center; }
 .kotari-file-name {
   flex: 1;
@@ -188,6 +202,48 @@ const STYLE = `
   text-align: left;
 }
 
+/* Settings bar (bottom) */
+.kotari-settings-bar {
+  display: flex;
+  gap: 4px;
+  padding: 8px 10px;
+  border-top: 1px solid #444;
+  flex-shrink: 0;
+}
+
+/* Settings modal */
+.kotari-settings-list {
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.kotari-settings-row {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.kotari-settings-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 6px;
+  font-size: 12px;
+  background: #1e1e1e;
+  color: #ddd;
+  border: 1px solid #555;
+  border-radius: 4px;
+  outline: none;
+}
+.kotari-settings-row input:focus { border-color: #7b8cde; }
+.kotari-settings-row input.label-input { flex: 0 0 38%; }
+.kotari-settings-btns {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  justify-content: flex-end;
+}
+
 /* Modal overlay */
 .kotari-modal-overlay {
   position: fixed;
@@ -219,7 +275,7 @@ const STYLE = `
   margin-bottom: 4px;
   margin-top: 8px;
 }
-.kotari-modal input, .kotari-modal select {
+.kotari-modal input, .kotari-modal select, .kotari-modal textarea {
   width: 100%;
   padding: 6px 8px;
   font-size: 13px;
@@ -228,8 +284,13 @@ const STYLE = `
   border: 1px solid #555;
   border-radius: 4px;
   outline: none;
+  font-family: inherit;
 }
-.kotari-modal input:focus { border-color: #7b8cde; }
+.kotari-modal textarea {
+  resize: vertical;
+  min-height: 70px;
+}
+.kotari-modal input:focus, .kotari-modal textarea:focus { border-color: #7b8cde; }
 .kotari-modal-btns {
   display: flex;
   gap: 8px;
@@ -320,14 +381,15 @@ const STYLE = `
 let state = {
   currentPath: "/",
   items: [],
-  shortcuts: {},
-  selectedItem: null,
+  shortcuts: [],
+  selectedItems: new Set(),
   previewMode: false,
   previewContent: null,
   diskUsage: null,
   downloading: false,
   downloadProgress: null,
   cloning: false,
+  settingsPath: "",
   statusMsg: "",
   statusType: "",
 };
@@ -344,7 +406,7 @@ async function apiFetch(path, options = {}) {
 }
 
 async function browse(dirPath) {
-  state.selectedItem = null;
+  state.selectedItems = new Set();
   state.previewMode = false;
   state.previewContent = null;
   const data = await apiFetch(`/kotari/browse?path=${encodeURIComponent(dirPath)}`);
@@ -361,9 +423,29 @@ async function browse(dirPath) {
 async function fetchSystemInfo() {
   const data = await apiFetch("/kotari/system_info");
   if (!data.error) {
-    state.shortcuts = data.shortcuts || {};
+    state.shortcuts = data.shortcuts || [];
     state.currentPath = data.comfyui_base || "/";
   }
+}
+
+async function fetchSettings() {
+  const data = await apiFetch("/kotari/settings");
+  if (!data.error) {
+    state.settingsPath = data.config_path || "";
+    if (data.shortcuts && data.shortcuts.length >= 0) {
+      state.shortcuts = data.shortcuts;
+    }
+  }
+  return data;
+}
+
+async function saveSettings(shortcuts) {
+  const data = await apiFetch("/kotari/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ shortcuts }),
+  });
+  return data;
 }
 
 async function fetchDiskUsage() {
@@ -405,13 +487,22 @@ async function doMkdir(dirPath) {
   return data;
 }
 
-async function doDownload(url, destination, filename) {
+async function doDownload(urls, destination) {
   const data = await apiFetch("/kotari/download", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, destination, filename }),
+    body: JSON.stringify({ urls, destination }),
   });
   return data;
+}
+
+async function doDownloadSelected(paths) {
+  const resp = await api.fetchApi("/kotari/download_selected", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths }),
+  });
+  return await resp.json();
 }
 
 async function doGitClone(repoUrl, destination, branch) {
@@ -423,10 +514,12 @@ async function doGitClone(repoUrl, destination, branch) {
   return data;
 }
 
-async function doUpload(file, destination) {
+async function doUpload(files, destination) {
   const formData = new FormData();
   formData.append("destination", destination);
-  formData.append("file", file);
+  for (const file of files) {
+    formData.append("file", file);
+  }
   const resp = await api.fetchApi("/kotari/upload", {
     method: "POST",
     body: formData,
@@ -462,7 +555,11 @@ function showModal(title, fields, onSubmit) {
   let html = `<h3>${title}</h3>`;
   for (const f of fields) {
     html += `<label>${f.label}</label>`;
-    html += `<input type="${f.type || "text"}" id="kotari-field-${f.id}" value="${f.value || ""}" placeholder="${f.placeholder || ""}" />`;
+    if (f.type === "textarea") {
+      html += `<textarea id="kotari-field-${f.id}" placeholder="${f.placeholder || ""}">${f.value || ""}</textarea>`;
+    } else {
+      html += `<input type="${f.type || "text"}" id="kotari-field-${f.id}" value="${f.value || ""}" placeholder="${f.placeholder || ""}" />`;
+    }
   }
   html += `<div class="kotari-progress" id="kotari-modal-progress" style="display:none">
     <div class="kotari-progress-bar"><div class="kotari-progress-bar-fill" id="kotari-modal-progress-fill"></div></div>
@@ -483,20 +580,23 @@ function showModal(title, fields, onSubmit) {
   overlay.querySelector("#kotari-modal-ok").onclick = async () => {
     const values = {};
     for (const f of fields) {
-      values[f.id] = overlay.querySelector(`#kotari-field-${f.id}`).value;
+      const el = overlay.querySelector(`#kotari-field-${f.id}`);
+      values[f.id] = f.type === "textarea" ? el.value : el.value;
     }
     await onSubmit(values, overlay);
   };
 
   // Focus first input
   setTimeout(() => {
-    const first = overlay.querySelector("input");
+    const first = overlay.querySelector("input, textarea");
     if (first) first.focus();
   }, 50);
 
-  // Enter key submits
+  // Enter key submits (skip for textarea)
   modal.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") overlay.querySelector("#kotari-modal-ok").click();
+    if (e.key === "Enter" && e.target.tagName !== "TEXTAREA") {
+      overlay.querySelector("#kotari-modal-ok").click();
+    }
   });
 
   return overlay;
@@ -526,6 +626,89 @@ function showConfirm(message, onConfirm) {
 }
 
 // =========================================================================
+// Settings modal (customizable quick-nav directories)
+// =========================================================================
+
+function showSettingsModal(addNew = false) {
+  const overlay = document.createElement("div");
+  overlay.className = "kotari-modal-overlay";
+  const modal = document.createElement("div");
+  modal.className = "kotari-modal";
+  modal.style.maxWidth = "560px";
+
+  modal.innerHTML = `
+    <h3>⚙ Quick-Nav Settings</h3>
+    <p style="color:#aaa;font-size:12px;margin:0 0 10px">Buttons shown in the top navigation row. Add, edit or remove directories, then save.</p>
+    <div class="kotari-settings-list" id="kotari-settings-list"></div>
+    <div class="kotari-settings-btns">
+      <button class="kotari-btn" id="kotari-settings-add">+ Add Folder</button>
+      <button class="kotari-btn" id="kotari-settings-cancel">Cancel</button>
+      <button class="kotari-btn kotari-btn-primary" id="kotari-settings-save">Save</button>
+    </div>
+    <p style="color:#666;font-size:11px;margin:10px 0 0">Saved to: <code id="kotari-settings-path">—</code></p>
+  `;
+  overlay.appendChild(modal);
+  document.body.appendChild(overlay);
+
+  const listEl = modal.querySelector("#kotari-settings-list");
+  const rows = state.shortcuts.map((s) => ({ label: s.label, path: s.path }));
+  if (addNew) rows.push({ label: "", path: "" });
+
+  function renderRows() {
+    listEl.innerHTML = "";
+    rows.forEach((row, idx) => {
+      const rowEl = document.createElement("div");
+      rowEl.className = "kotari-settings-row";
+      rowEl.innerHTML = `
+        <input class="label-input" type="text" placeholder="Name" value="${escapeAttr(row.label)}" />
+        <input type="text" placeholder="/path/to/folder" value="${escapeAttr(row.path)}" />
+        <button class="kotari-btn kotari-btn-danger" title="Remove">✕</button>
+      `;
+      rowEl.querySelector(".label-input").oninput = (e) => { row.label = e.target.value; };
+      rowEl.querySelectorAll("input")[1].oninput = (e) => { row.path = e.target.value; };
+      rowEl.querySelector("button").onclick = () => {
+        rows.splice(idx, 1);
+        renderRows();
+      };
+      listEl.appendChild(rowEl);
+    });
+    if (rows.length === 0) {
+      listEl.innerHTML = `<div style="color:#666;font-size:12px;text-align:center;padding:10px">No directories yet — click “+ Add Folder”.</div>`;
+    }
+  }
+
+  renderRows();
+
+  modal.querySelector("#kotari-settings-add").onclick = () => {
+    rows.push({ label: "", path: "" });
+    renderRows();
+    const inputs = listEl.querySelectorAll("input");
+    if (inputs.length) inputs[inputs.length - 2]?.focus();
+  };
+  modal.querySelector("#kotari-settings-cancel").onclick = () => overlay.remove();
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) overlay.remove(); });
+
+  modal.querySelector("#kotari-settings-save").onclick = async () => {
+    const saved = await saveSettings(rows);
+    if (saved.error) {
+      setStatus(saved.error, "error");
+      return;
+    }
+    state.shortcuts = saved.shortcuts || [];
+    overlay.remove();
+    render();
+    setStatus(`Saved ${state.shortcuts.length} nav buttons`, "success");
+  };
+
+  // Load settings metadata (config path) in the background
+  fetchSettings().then((data) => {
+    if (!data.error && data.config_path) {
+      modal.querySelector("#kotari-settings-path").textContent = data.config_path;
+    }
+  });
+}
+
+// =========================================================================
 // File type helpers
 // =========================================================================
 
@@ -550,6 +733,10 @@ function isPreviewable(name) {
   return textExts.includes(ext) || name.startsWith(".");
 }
 
+function escapeAttr(s) {
+  return String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+}
+
 // =========================================================================
 // Render
 // =========================================================================
@@ -557,9 +744,9 @@ function isPreviewable(name) {
 function render() {
   if (!rootEl) return;
 
-  // Build quick nav buttons
-  const shortcutBtns = Object.entries(state.shortcuts)
-    .map(([label, path]) => `<button data-nav="${path}">${label}</button>`)
+  // Quick nav buttons
+  const shortcutBtns = state.shortcuts
+    .map((s) => `<button data-nav="${escapeAttr(s.path)}">${escapeAttr(s.label)}</button>`)
     .join("");
 
   // Disk usage
@@ -575,6 +762,7 @@ function render() {
   }
 
   // File list
+  const selCount = state.selectedItems.size;
   let fileListHtml = "";
   if (state.items.length === 0) {
     fileListHtml = `<div class="kotari-empty">Empty directory</div>`;
@@ -582,23 +770,27 @@ function render() {
     for (const item of state.items) {
       const icon = getFileIcon(item);
       const sizeStr = item.size_h || "";
-      const selected = state.selectedItem === item.name ? " selected" : "";
+      const selected = state.selectedItems.has(item.name) ? " selected" : "";
+      const check = !item.is_dir
+        ? `<input type="checkbox" class="kotari-check" data-check="${escapeAttr(item.name)}" ${state.selectedItems.has(item.name) ? "checked" : ""} />`
+        : "";
       const previewBtn = !item.is_dir && isPreviewable(item.name)
-        ? `<button data-preview="${item.name}" title="Preview">👁</button>`
+        ? `<button data-preview="${escapeAttr(item.name)}" title="Preview">👁</button>`
         : "";
       const exportBtn = !item.is_dir
-        ? `<button data-export="${item.name}" title="Download to local">⬇</button>`
+        ? `<button data-export="${escapeAttr(item.name)}" title="Download to local">⬇</button>`
         : "";
       fileListHtml += `
-        <div class="kotari-file-item${selected}" data-name="${item.name}" data-isdir="${item.is_dir}">
+        <div class="kotari-file-item${selected}" data-name="${escapeAttr(item.name)}" data-isdir="${item.is_dir}">
+          ${check}
           <span class="kotari-file-icon">${icon}</span>
-          <span class="kotari-file-name" title="${item.name}">${item.name}</span>
+          <span class="kotari-file-name" title="${escapeAttr(item.name)}">${escapeAttr(item.name)}</span>
           <span class="kotari-file-size">${sizeStr}</span>
           <span class="kotari-file-actions">
             ${previewBtn}
             ${exportBtn}
-            <button data-rename="${item.name}" title="Rename">✏️</button>
-            <button class="danger" data-delete="${item.name}" title="Delete">🗑</button>
+            <button data-rename="${escapeAttr(item.name)}" title="Rename">✏️</button>
+            <button class="danger" data-delete="${escapeAttr(item.name)}" title="Delete">🗑</button>
           </span>
         </div>
       `;
@@ -621,21 +813,27 @@ function render() {
     `;
   }
 
+  const downloadSelBtn = selCount > 0
+    ? `<button class="kotari-btn kotari-btn-primary" id="kotari-download-sel">⬇ Download Selected (${selCount})</button>`
+    : "";
+
   rootEl.innerHTML = `
     <div class="kotari-header">
       <h3>\uD83D\uDCC2 Kotari File Manager</h3>
       <div class="kotari-quick-nav">
         <button data-nav="/">Root</button>
         ${shortcutBtns}
+        <button class="add-nav" id="kotari-add-folder" title="Add a folder shortcut">+ Folder</button>
       </div>
       <div class="kotari-path-bar">
         <button class="kotari-btn" id="kotari-up" title="Go up">\u2191</button>
-        <input type="text" id="kotari-path-input" value="${state.currentPath}" />
+        <input type="text" id="kotari-path-input" value="${escapeAttr(state.currentPath)}" />
         <button class="kotari-btn" id="kotari-go" title="Navigate">Go</button>
       </div>
       <div class="kotari-toolbar">
         <button class="kotari-btn" id="kotari-refresh" title="Refresh">\u21BB</button>
         <button class="kotari-btn" id="kotari-new-folder" title="New folder">+ Folder</button>
+        ${downloadSelBtn}
       </div>
       ${diskHtml}
     </div>
@@ -648,8 +846,11 @@ function render() {
       <div class="kotari-action-btns">
         <button class="kotari-btn kotari-btn-primary" id="kotari-download-btn">\u2B07 Download from URL</button>
         <button class="kotari-btn kotari-btn-primary" id="kotari-clone-btn">\uD83D\uDD17 Clone Git Repo</button>
-        <button class="kotari-btn" id="kotari-upload-btn">\u2B06 Upload File</button>
+        <button class="kotari-btn" id="kotari-upload-btn">\u2B06 Upload Files</button>
       </div>
+    </div>
+    <div class="kotari-settings-bar">
+      <button class="kotari-btn" id="kotari-settings-btn">\u2699 Settings</button>
     </div>
     <div class="kotari-status ${state.statusType}">${state.statusMsg}</div>
   `;
@@ -671,6 +872,14 @@ function bindEvents() {
       fetchDiskUsage().then(render);
     };
   });
+
+  // Add folder shortcut (top nav row)
+  const addFolderNavBtn = rootEl.querySelector("#kotari-add-folder");
+  if (addFolderNavBtn) addFolderNavBtn.onclick = () => showSettingsModal(true);
+
+  // Settings button (bottom bar)
+  const settingsBtn = rootEl.querySelector("#kotari-settings-btn");
+  if (settingsBtn) settingsBtn.onclick = () => showSettingsModal(false);
 
   // Path input
   const pathInput = rootEl.querySelector("#kotari-path-input");
@@ -712,19 +921,78 @@ function bindEvents() {
     });
   };
 
+  // Download selected (multi)
+  const downloadSelBtn = rootEl.querySelector("#kotari-download-sel");
+  if (downloadSelBtn) downloadSelBtn.onclick = async () => {
+    const names = [...state.selectedItems];
+    if (names.length === 0) return;
+    const paths = names.map((n) => state.currentPath + "/" + n);
+    setStatus(`Preparing ${names.length} file(s)...`);
+    const result = await doDownloadSelected(paths);
+    if (result.error) {
+      setStatus(result.error, "error");
+      return;
+    }
+    // Download the zip via the same export route
+    const resp = await api.fetchApi("/kotari/download_selected", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+    if (!resp.ok) {
+      setStatus(`Download failed (HTTP ${resp.status})`, "error");
+      return;
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "kotari_download.zip";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    setStatus(`Downloaded ${paths.length} file(s)`, "success");
+  };
+
   // File items — click to navigate / select
   rootEl.querySelectorAll(".kotari-file-item").forEach((el) => {
     el.onclick = (e) => {
       // Don't handle clicks on action buttons
       if (e.target.closest(".kotari-file-actions")) return;
+      // Don't treat checkbox clicks as row clicks
+      if (e.target.classList.contains("kotari-check")) return;
 
       const name = el.dataset.name;
       const isDir = el.dataset.isdir === "true";
       if (isDir) {
         browse(state.currentPath + "/" + name);
       } else {
-        state.selectedItem = state.selectedItem === name ? null : name;
+        if (state.selectedItems.has(name)) state.selectedItems.delete(name);
+        else state.selectedItems.add(name);
         render();
+      }
+    };
+  });
+
+  // Checkbox toggle
+  rootEl.querySelectorAll("[data-check]").forEach((cb) => {
+    cb.onchange = () => {
+      const name = cb.dataset.check;
+      if (cb.checked) state.selectedItems.add(name);
+      else state.selectedItems.delete(name);
+      cb.closest(".kotari-file-item").classList.toggle("selected", cb.checked);
+      // Refresh only the "Download Selected" button label
+      const btn = rootEl.querySelector("#kotari-download-sel");
+      const n = state.selectedItems.size;
+      if (n > 0) {
+        if (!btn) {
+          render();
+        } else {
+          btn.textContent = `⬇ Download Selected (${n})`;
+        }
+      } else if (btn) {
+        btn.remove();
       }
     };
   });
@@ -813,15 +1081,19 @@ function bindEvents() {
     };
   });
 
-  // Download button
+  // Download button (multi-URL)
   const dlBtn = rootEl.querySelector("#kotari-download-btn");
   if (dlBtn) dlBtn.onclick = () => {
-    const overlay = showModal("Download File from URL", [
-      { id: "url", label: "URL", placeholder: "https://huggingface.co/..." },
+    const overlay = showModal("Download Files from URLs", [
+      { id: "urls", type: "textarea", label: "URLs (one per line)", placeholder: "https://...\nhttps://..." },
       { id: "destination", label: "Save to directory", value: state.currentPath },
-      { id: "filename", label: "Filename (optional)", placeholder: "auto-detect" },
     ], async (values, ov) => {
-      if (!values.url) return;
+      const urls = (values.urls || "")
+        .split("\n")
+        .map((u) => u.trim())
+        .filter(Boolean);
+      if (urls.length === 0) return;
+
       const progressEl = ov.querySelector("#kotari-modal-progress");
       const fillEl = ov.querySelector("#kotari-modal-progress-fill");
       const textEl = ov.querySelector("#kotari-modal-progress-text");
@@ -829,35 +1101,42 @@ function bindEvents() {
       progressEl.style.display = "block";
       okBtn.disabled = true;
       okBtn.textContent = "Downloading...";
-      textEl.textContent = "Starting download...";
+      textEl.textContent = `Starting ${urls.length} download(s)...`;
 
       state.downloading = true;
 
-      const result = await doDownload(values.url, values.destination, values.filename);
+      const result = await doDownload(urls, values.destination);
       state.downloading = false;
 
-      if (result.ok) {
-        fillEl.style.width = "100%";
-        textEl.textContent = `Done! ${result.size_h}`;
-        setStatus(`Downloaded: ${result.path}`, "success");
-        setTimeout(() => {
-          ov.remove();
-          browse(state.currentPath);
-          fetchDiskUsage().then(render);
-        }, 1000);
-      } else {
+      if (result.error) {
         textEl.textContent = `Error: ${result.error}`;
         okBtn.disabled = false;
         okBtn.textContent = "Retry";
         setStatus(result.error, "error");
+        return;
       }
+
+      const ok = result.succeeded ?? (result.ok ? 1 : 0);
+      const fail = result.failed ?? 0;
+      fillEl.style.width = "100%";
+      textEl.textContent = `Done! ${ok} succeeded, ${fail} failed.`;
+      setStatus(
+        fail === 0 ? `Downloaded ${ok} file(s)` : `Downloaded ${ok}, failed ${fail}`,
+        fail === 0 ? "success" : "error"
+      );
+      setTimeout(() => {
+        ov.remove();
+        browse(state.currentPath);
+        fetchDiskUsage().then(render);
+      }, 1000);
     });
   };
 
   // Clone button
   const cloneBtn = rootEl.querySelector("#kotari-clone-btn");
   if (cloneBtn) cloneBtn.onclick = () => {
-    const defaultDest = state.shortcuts["Custom Nodes"] || state.currentPath;
+    const shortcutPath = state.shortcuts.find((s) => s.label === "Custom Nodes")?.path;
+    const defaultDest = shortcutPath || state.currentPath;
     showModal("Clone Git Repository", [
       { id: "repo_url", label: "Repository URL", placeholder: "https://github.com/user/repo.git" },
       { id: "destination", label: "Clone to", value: defaultDest },
@@ -897,23 +1176,25 @@ function bindEvents() {
     });
   };
 
-  // Upload button
+  // Upload button (multi-file)
   const uploadBtn = rootEl.querySelector("#kotari-upload-btn");
   if (uploadBtn) uploadBtn.onclick = () => {
     const input = document.createElement("input");
     input.type = "file";
+    input.multiple = true;
     input.onchange = async () => {
-      const file = input.files[0];
-      if (!file) return;
-      setStatus(`Uploading ${file.name}...`);
-      const result = await doUpload(file, state.currentPath);
-      if (result.ok) {
-        setStatus(`Uploaded: ${file.name} (${result.size_h})`, "success");
-        browse(state.currentPath);
-        fetchDiskUsage().then(render);
-      } else {
+      const files = Array.from(input.files || []);
+      if (files.length === 0) return;
+      setStatus(`Uploading ${files.length} file(s)...`);
+      const result = await doUpload(files, state.currentPath);
+      if (result.error) {
         setStatus(result.error, "error");
+        return;
       }
+      const count = result.count || files.length;
+      setStatus(`Uploaded ${count} file(s)`, "success");
+      browse(state.currentPath);
+      fetchDiskUsage().then(render);
     };
     input.click();
   };
@@ -982,6 +1263,7 @@ app.registerExtension({
 
         // Initialize
         await fetchSystemInfo();
+        await fetchSettings();
         await browse(state.currentPath);
         await fetchDiskUsage();
         render();
