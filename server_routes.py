@@ -513,22 +513,100 @@ async def kotari_download(request):
 
 
 # ---------------------------------------------------------------------------
-# POST /kotari/download_selected  {paths: [...]}  — zip and serve to browser
+# POST /kotari/download_selected  {paths: [...]}  — zip files/folders for browser
 # ---------------------------------------------------------------------------
 
-@routes.post("/kotari/download_selected")
-async def kotari_download_selected(request):
+# Files above this size are stored (not deflated): model weights don't compress
+# and deflating them would burn CPU for nothing.
+_ZIP_STORE_THRESHOLD = 64 * 1024 * 1024
+
+
+def _attachment_header(filename: str) -> str:
+    """Build a Content-Disposition header that survives non-ASCII names."""
+    try:
+        filename.encode("ascii")
+        return f'attachment; filename="{filename}"'
+    except UnicodeEncodeError:
+        return f"attachment; filename*=UTF-8''{quote(filename)}"
+
+
+def _zip_write_file(zf, full: str, arcname: str):
+    large = os.path.getsize(full) > _ZIP_STORE_THRESHOLD
+    zf.write(
+        full,
+        arcname=arcname,
+        compress_type=zipfile.ZIP_STORED if large else zipfile.ZIP_DEFLATED,
+    )
+
+
+def _zip_add_dir(zf, src_dir: str, arc_root: str):
+    """Add a whole directory tree to the zip, preserving relative structure."""
+    wrote = False
+    for root, dirs, files in os.walk(src_dir):
+        rel = os.path.relpath(root, src_dir)
+        arc_dir = arc_root if rel in (".", "") else os.path.join(arc_root, rel)
+        arc_dir = arc_dir.replace(os.sep, "/")
+        # Keep empty directories so the extracted tree matches the source
+        if not files and not dirs:
+            zf.writestr(arc_dir + "/", "")
+            wrote = True
+        for fn in files:
+            full = os.path.join(root, fn)
+            if os.path.islink(full):
+                continue
+            try:
+                _zip_write_file(zf, full, arc_dir + "/" + fn)
+                wrote = True
+            except OSError:
+                continue
+    if not wrote:
+        zf.writestr(arc_root + "/", "")
+
+
+async def _read_selected_paths(request):
+    """Accept both JSON ({paths: []}) and form-encoded (paths=...&paths=...)."""
+    ctype = request.content_type or ""
+    if "json" in ctype:
+        data = await request.json()
+        return data.get("paths", [])
+    post = await request.post()
+    return post.getall("paths", [])
+
+
+@routes.post("/kotari/download_check")
+async def kotari_download_check(request):
+    """Pre-flight check so the browser download does not fail silently."""
     data = await request.json()
     raw_paths = data.get("paths", [])
     if not isinstance(raw_paths, list) or not raw_paths:
         return web.json_response({"error": "paths required"}, status=400)
 
-    files = []
+    missing = [str(p) for p in raw_paths if not os.path.exists(_safe_path(str(p)))]
+    if missing:
+        return web.json_response({
+            "error": f"{len(missing)} path(s) no longer exist",
+            "missing": missing,
+        }, status=404)
+    return web.json_response({"ok": True, "count": len(raw_paths)})
+
+
+@routes.post("/kotari/download_selected")
+async def kotari_download_selected(request):
+    raw_paths = await _read_selected_paths(request)
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return web.json_response({"error": "paths required"}, status=400)
+
+    targets = []
     for raw in raw_paths:
         target = _safe_path(str(raw))
-        if not os.path.isfile(target):
-            return web.json_response({"error": f"Not a file: {target}"}, status=400)
-        files.append(target)
+        if not os.path.exists(target):
+            return web.json_response({"error": f"Not found: {target}"}, status=400)
+        targets.append(target)
+
+    zip_name = "kotari_download.zip"
+    if len(targets) == 1 and os.path.isdir(targets[0]):
+        base = os.path.basename(targets[0].rstrip("\\/")) or "folder"
+        zip_name = base + ".zip"
 
     tmp_path = None
     prepared = False
@@ -536,9 +614,14 @@ async def kotari_download_selected(request):
     try:
         fd, tmp_path = tempfile.mkstemp(prefix="kotari_", suffix=".zip")
         os.close(fd)
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fpath in files:
-                zf.write(fpath, arcname=os.path.basename(fpath))
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED,
+                             allowZip64=True) as zf:
+            for target in targets:
+                if os.path.isfile(target):
+                    _zip_write_file(zf, target, os.path.basename(target))
+                else:
+                    base = os.path.basename(target.rstrip("\\/")) or "folder"
+                    _zip_add_dir(zf, target, base)
 
         size = os.path.getsize(tmp_path)
         response = web.StreamResponse(
@@ -546,7 +629,7 @@ async def kotari_download_selected(request):
             headers={
                 "Content-Type": "application/zip",
                 "Content-Length": str(size),
-                "Content-Disposition": 'attachment; filename="kotari_download.zip"',
+                "Content-Disposition": _attachment_header(zip_name),
                 "Cache-Control": "no-cache",
             },
         )
@@ -680,46 +763,113 @@ async def kotari_export_file(request):
 
 
 # ---------------------------------------------------------------------------
-# POST /kotari/upload  (multipart: destination + one or more "file" parts)
+# POST /kotari/upload  (multipart: destination + pairs of "rel" / "file" parts)
 # ---------------------------------------------------------------------------
+
+def _safe_rel_path(raw) -> str:
+    """Clean a client-supplied relative path; reject absolute paths / traversal.
+
+    Returns "" when the value is unusable.
+    """
+    s = str(raw or "").replace("\\", "/").strip().strip("/")
+    if not s:
+        return ""
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        return ""
+    # Reject Windows drive letters ("C:") and NTFS alternate data streams
+    if any(":" in p for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def _resolve_upload_target(dest_dir: str, rel: str):
+    """Absolute path for a relative upload name, or None if it escapes dest_dir."""
+    root = os.path.realpath(dest_dir)
+    full = os.path.realpath(os.path.join(root, *rel.split("/")))
+    try:
+        inside = os.path.commonpath([full, root]) == root
+    except ValueError:  # different drives
+        inside = False
+    return full if inside else None
+
 
 @routes.post("/kotari/upload")
 async def kotari_upload(request):
     try:
         reader = await request.multipart()
         dest_dir = None
+        pending_rel = None       # None = no "rel" part supplied for this file
+        pending_rel_raw = ""
         uploaded = []
+        skipped = []
 
         async for part in reader:
             if part.name == "destination":
                 dest_dir = _safe_path((await part.text()).strip())
+            elif part.name == "rel":
+                pending_rel_raw = (await part.text()).strip()
+                pending_rel = _safe_rel_path(pending_rel_raw)
             elif part.name == "file":
-                filename = part.filename
+                filename = os.path.basename((part.filename or "upload.bin").replace("\\", "/"))
+                if pending_rel is None:
+                    # No rel part: derive the name from the bare filename
+                    rel = _safe_rel_path(filename)
+                    label = filename
+                else:
+                    rel = pending_rel
+                    label = pending_rel_raw or filename
+                pending_rel = None
+                pending_rel_raw = ""
+
                 if not dest_dir:
                     dest_dir = _safe_path(".")
-                os.makedirs(dest_dir, exist_ok=True)
-                filepath = os.path.join(dest_dir, filename)
-                with open(filepath, "wb") as f:
+
+                if not rel:
+                    skipped.append(label)
+                    # Drain the part so the multipart stream stays in sync
+                    while await part.read_chunk(1024 * 256):
+                        pass
+                    continue
+
+                full = _resolve_upload_target(dest_dir, rel)
+                # Final guard: the resolved target must stay inside dest_dir
+                if full is None:
+                    skipped.append(label)
+                    while await part.read_chunk(1024 * 256):
+                        pass
+                    continue
+
+                os.makedirs(os.path.dirname(full) or os.path.realpath(dest_dir), exist_ok=True)
+                with open(full, "wb") as f:
                     while True:
                         chunk = await part.read_chunk(1024 * 256)
                         if not chunk:
                             break
                         f.write(chunk)
-                size = os.path.getsize(filepath)
+                size = os.path.getsize(full)
                 uploaded.append({
-                    "filename": filename,
-                    "path": filepath,
+                    "filename": rel,
+                    "path": full,
                     "size": size,
                     "size_h": _format_size(size),
                 })
 
         if not uploaded:
-            return web.json_response({"error": "No file received"}, status=400)
+            if skipped:
+                shown = ", ".join(skipped[:5])
+                more = "" if len(skipped) <= 5 else f" (+{len(skipped) - 5} more)"
+                return web.json_response({
+                    "error": f"No file received — {len(skipped)} rejected: {shown}{more}",
+                    "skipped": skipped,
+                }, status=400)
+            return web.json_response({"error": "No file received", "skipped": []}, status=400)
 
         return web.json_response({
             "ok": True,
             "files": uploaded,
             "count": len(uploaded),
+            "skipped": skipped,
             # Backwards-compatible single-file fields
             "path": uploaded[0]["path"],
             "size": uploaded[0]["size"],

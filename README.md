@@ -25,8 +25,10 @@ Then restart ComfyUI.
 
 - **Browse & navigate** directories with point-and-click
 - **Download files** from URLs with progress tracking
+- **Download files and whole folders** as a single zip (multi-select)
 - **Clone Git repos** to custom_nodes or anywhere
-- **Upload files** from your browser
+- **Upload files** from your browser — drag in several files *or folders* at once
+- **Customizable quick-nav** buttons (add, edit, remove directories)
 - **Create, rename, delete** folders and files
 - **Preview text files** (code, logs, configs, etc.)
 - **View disk usage** at a glance
@@ -36,8 +38,12 @@ Then restart ComfyUI.
 | Action | How |
 |--------|-----|
 | Download model | Click "⬇️ Download from URL", paste link |
+| Download folder(s)/file(s) | Tick the checkboxes, then "⬇ Download Selected" (zips the selection) |
 | Clone repo | Click "🔗 Clone Git Repo", paste repo URL |
-| Upload file | Click "⬆️ Upload File", select from browser |
+| Upload file(s) | Click "⬆️ Upload Files", select one or more files |
+| Upload folder(s) | Drag files or folders into the panel — structure is preserved |
+| Customize nav buttons | Click "⚙ Settings" at the bottom |
+| Add a nav button | Click "+ Folder" in the quick-nav row |
 | Navigate | Click folders or use quick-nav buttons (Models, Output, etc.) |
 | Rename/Move | Click ✏️ pencil icon next to file |
 | Delete | Click 🗑️ trash icon (confirms before deleting) |

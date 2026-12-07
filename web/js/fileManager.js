@@ -129,6 +129,16 @@ const STYLE = `
   overflow-y: auto;
   border-top: 1px solid #444;
 }
+.kotari-fm.kotari-drag-over {
+  outline: 2px dashed #5b8cde;
+  outline-offset: -4px;
+  background: #1c2534;
+}
+.kotari-drop-hint {
+  font-size: 11px;
+  color: #777;
+  margin-top: 6px;
+}
 .kotari-file-item {
   display: flex;
   align-items: center;
@@ -395,6 +405,7 @@ let state = {
 };
 
 let rootEl = null;
+let dragDepth = 0;
 
 // =========================================================================
 // API helpers
@@ -505,11 +516,13 @@ async function doGitClone(repoUrl, destination, branch) {
   return data;
 }
 
-async function doUpload(files, destination) {
+// entries: [{ file: File, relPath: "folder/sub/name.ext" }, ...]
+async function doUpload(entries, destination) {
   const formData = new FormData();
   formData.append("destination", destination);
-  for (const file of files) {
-    formData.append("file", file);
+  for (const entry of entries) {
+    formData.append("rel", entry.relPath || entry.file.name);
+    formData.append("file", entry.file, entry.file.name);
   }
   const resp = await api.fetchApi("/kotari/upload", {
     method: "POST",
@@ -728,6 +741,33 @@ function escapeAttr(s) {
   return String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
+// Submit a hidden form so the browser downloads natively (streams to disk).
+function triggerZipDownload(paths) {
+  let frame = document.getElementById("kotari-dl-frame");
+  if (!frame) {
+    frame = document.createElement("iframe");
+    frame.id = "kotari-dl-frame";
+    frame.name = "kotari-dl-frame";
+    frame.style.display = "none";
+    document.body.appendChild(frame);
+  }
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = api.apiURL("/kotari/download_selected");
+  form.target = "kotari-dl-frame";
+  form.style.display = "none";
+  for (const p of paths) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "paths";
+    input.value = p;
+    form.appendChild(input);
+  }
+  document.body.appendChild(form);
+  form.submit();
+  setTimeout(() => form.remove(), 0);
+}
+
 // =========================================================================
 // Render
 // =========================================================================
@@ -762,9 +802,7 @@ function render() {
       const icon = getFileIcon(item);
       const sizeStr = item.size_h || "";
       const selected = state.selectedItems.has(item.name) ? " selected" : "";
-      const check = !item.is_dir
-        ? `<input type="checkbox" class="kotari-check" data-check="${escapeAttr(item.name)}" ${state.selectedItems.has(item.name) ? "checked" : ""} />`
-        : "";
+      const check = `<input type="checkbox" class="kotari-check" data-check="${escapeAttr(item.name)}" ${state.selectedItems.has(item.name) ? "checked" : ""} />`;
       const previewBtn = !item.is_dir && isPreviewable(item.name)
         ? `<button data-preview="${escapeAttr(item.name)}" title="Preview">👁</button>`
         : "";
@@ -839,6 +877,7 @@ function render() {
         <button class="kotari-btn kotari-btn-primary" id="kotari-clone-btn">\uD83D\uDD17 Clone Git Repo</button>
         <button class="kotari-btn" id="kotari-upload-btn">\u2B06 Upload Files</button>
       </div>
+      <div class="kotari-drop-hint">Tip: drag files or whole folders into this panel to upload.</div>
     </div>
     <div class="kotari-settings-bar">
       <button class="kotari-btn" id="kotari-settings-btn">\u2699 Settings</button>
@@ -912,37 +951,28 @@ function bindEvents() {
     });
   };
 
-  // Download selected (multi)
+  // Download selected (files and/or whole folders) as one zip
   const downloadSelBtn = rootEl.querySelector("#kotari-download-sel");
   if (downloadSelBtn) downloadSelBtn.onclick = async () => {
     const names = [...state.selectedItems];
     if (names.length === 0) return;
     const paths = names.map((n) => state.currentPath + "/" + n);
-    setStatus(`Preparing ${names.length} file(s)...`);
-    const resp = await api.fetchApi("/kotari/download_selected", {
+    setStatus(`Checking ${names.length} item(s)...`);
+
+    const check = await apiFetch("/kotari/download_check", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paths }),
     });
-    if (!resp.ok) {
-      try {
-        const errData = await resp.json();
-        setStatus(errData.error || `Download failed (HTTP ${resp.status})`, "error");
-      } catch (_e) {
-        setStatus(`Download failed (HTTP ${resp.status})`, "error");
-      }
+    if (check.error) {
+      setStatus(check.error, "error");
       return;
     }
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "kotari_download.zip";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
-    setStatus(`Downloaded ${paths.length} file(s)`, "success");
+
+    // Native browser download: a multi-GB zip streams to disk instead of
+    // being buffered in page memory (which is what blob() would do).
+    triggerZipDownload(paths);
+    setStatus(`Download started — ${names.length} item(s) zipping`, "success");
   };
 
   // File items — click to navigate / select
@@ -1166,28 +1196,135 @@ function bindEvents() {
     });
   };
 
-  // Upload button (multi-file)
+  // Upload button (multi-file picker)
   const uploadBtn = rootEl.querySelector("#kotari-upload-btn");
   if (uploadBtn) uploadBtn.onclick = () => {
     const input = document.createElement("input");
     input.type = "file";
     input.multiple = true;
     input.onchange = async () => {
-      const files = Array.from(input.files || []);
-      if (files.length === 0) return;
-      setStatus(`Uploading ${files.length} file(s)...`);
-      const result = await doUpload(files, state.currentPath);
-      if (result.error) {
-        setStatus(result.error, "error");
-        return;
-      }
-      const count = result.count || files.length;
-      setStatus(`Uploaded ${count} file(s)`, "success");
-      browse(state.currentPath);
-      fetchDiskUsage().then(render);
+      const entries = Array.from(input.files || []).map((file) => ({
+        file,
+        relPath: file.name,
+      }));
+      await runUpload(entries);
     };
     input.click();
   };
+
+  // Drag & drop upload (accepts multiple files AND folders)
+  rootEl.ondragenter = (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+    e.preventDefault();
+    dragDepth += 1;
+    rootEl.classList.add("kotari-drag-over");
+  };
+  rootEl.ondragover = (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+  rootEl.ondragleave = () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) rootEl.classList.remove("kotari-drag-over");
+  };
+  rootEl.ondrop = async (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    rootEl.classList.remove("kotari-drag-over");
+    if (!e.dataTransfer) return;
+    setStatus("Reading dropped files...");
+    const entries = await collectDroppedEntries(e.dataTransfer);
+    await runUpload(entries);
+  };
+}
+
+// =========================================================================
+// Drag-and-drop upload helpers
+// =========================================================================
+
+function walkEntry(entry, prefix, out) {
+  return new Promise((resolve) => {
+    if (entry.isFile) {
+      entry.file(
+        (file) => {
+          out.push({ file, relPath: prefix + file.name });
+          resolve();
+        },
+        () => resolve()
+      );
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const dirPrefix = prefix + entry.name + "/";
+      const readBatch = () => {
+        reader.readEntries(
+          async (batch) => {
+            if (!batch.length) {
+              resolve();
+              return;
+            }
+            for (const child of batch) {
+              await walkEntry(child, dirPrefix, out);
+            }
+            readBatch();
+          },
+          () => resolve()
+        );
+      };
+      readBatch();
+      return;
+    }
+    resolve();
+  });
+}
+
+// Entries must be grabbed synchronously: DataTransferItem is invalid after the event.
+function collectDroppedEntries(dataTransfer) {
+  const entries = [];
+  const items = dataTransfer.items;
+  if (items && items.length) {
+    for (const item of items) {
+      if (item.kind !== "file" || typeof item.webkitGetAsEntry !== "function") continue;
+      const entry = item.webkitGetAsEntry();
+      if (entry) entries.push(entry);
+    }
+  }
+  if (!entries.length) {
+    // Fallback: plain files only (folders are not expanded)
+    return Promise.resolve(
+      Array.from(dataTransfer.files || []).map((file) => ({ file, relPath: file.name }))
+    );
+  }
+  return (async () => {
+    const out = [];
+    for (const entry of entries) {
+      await walkEntry(entry, "", out);
+    }
+    return out;
+  })();
+}
+
+async function runUpload(entries) {
+  if (!entries.length) {
+    setStatus("Nothing to upload", "error");
+    return;
+  }
+  setStatus(`Uploading ${entries.length} file(s)...`);
+  const result = await doUpload(entries, state.currentPath);
+  if (result.error) {
+    setStatus(result.error, "error");
+    return;
+  }
+  const count = result.count || entries.length;
+  const skipped = (result.skipped || []).length;
+  setStatus(
+    skipped ? `Uploaded ${count} file(s), skipped ${skipped}` : `Uploaded ${count} file(s)`,
+    skipped ? "error" : "success"
+  );
+  browse(state.currentPath);
+  fetchDiskUsage().then(render);
 }
 
 // =========================================================================
