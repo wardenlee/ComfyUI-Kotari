@@ -1213,15 +1213,18 @@ function bindEvents() {
   };
 
   // Drag & drop upload (accepts multiple files AND folders)
+  // stopPropagation keeps ComfyUI's own canvas drop handlers from stealing the event.
   rootEl.ondragenter = (e) => {
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
     e.preventDefault();
+    e.stopPropagation();
     dragDepth += 1;
     rootEl.classList.add("kotari-drag-over");
   };
   rootEl.ondragover = (e) => {
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
     e.preventDefault();
+    e.stopPropagation();
     e.dataTransfer.dropEffect = "copy";
   };
   rootEl.ondragleave = () => {
@@ -1230,6 +1233,7 @@ function bindEvents() {
   };
   rootEl.ondrop = async (e) => {
     e.preventDefault();
+    e.stopPropagation();
     dragDepth = 0;
     rootEl.classList.remove("kotari-drag-over");
     if (!e.dataTransfer) return;
