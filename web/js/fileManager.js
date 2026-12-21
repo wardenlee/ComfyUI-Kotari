@@ -393,6 +393,7 @@ let state = {
   items: [],
   shortcuts: [],
   selectedItems: new Set(),
+  clipboard: null,          // { mode: "cut"|"copy", paths: [...] }
   previewMode: false,
   previewContent: null,
   diskUsage: null,
@@ -485,6 +486,15 @@ async function doMove(source, destination) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ source, destination }),
+  });
+  return data;
+}
+
+async function doCopy(sources, destination, mode = "copy") {
+  const data = await apiFetch("/kotari/copy", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sources, destination, mode }),
   });
   return data;
 }
@@ -846,6 +856,11 @@ function render() {
     ? `<button class="kotari-btn kotari-btn-primary" id="kotari-download-sel">⬇ Download Selected (${selCount})</button>`
     : "";
 
+  // Clipboard toolbar: cut / copy / paste
+  const hasSelection = selCount > 0;
+  const hasClipboard = !!(state.clipboard && state.clipboard.paths && state.clipboard.paths.length);
+  const clipBadge = hasClipboard ? ` (${state.clipboard.paths.length})` : "";
+
   rootEl.innerHTML = `
     <div class="kotari-header">
       <h3>\uD83D\uDCC2 Kotari File Manager</h3>
@@ -862,6 +877,9 @@ function render() {
       <div class="kotari-toolbar">
         <button class="kotari-btn" id="kotari-refresh" title="Refresh">\u21BB</button>
         <button class="kotari-btn" id="kotari-new-folder" title="New folder">+ Folder</button>
+        <button class="kotari-btn" id="kotari-cut" title="Cut selected" ${hasSelection ? "" : "disabled"}>\u2702 Cut</button>
+        <button class="kotari-btn" id="kotari-copy" title="Copy selected" ${hasSelection ? "" : "disabled"}>\uD83D\uDCCB Copy</button>
+        <button class="kotari-btn kotari-btn-primary" id="kotari-paste" title="Paste into this folder" ${hasClipboard ? "" : "disabled"}>\uD83D\uDCCC Paste${clipBadge}</button>
         ${downloadSelBtn}
       </div>
       ${diskHtml}
@@ -873,8 +891,6 @@ function render() {
     <div class="kotari-actions-panel">
       <h4>Actions</h4>
       <div class="kotari-action-btns">
-        <button class="kotari-btn kotari-btn-primary" id="kotari-download-btn">\u2B07 Download from URL</button>
-        <button class="kotari-btn kotari-btn-primary" id="kotari-clone-btn">\uD83D\uDD17 Clone Git Repo</button>
         <button class="kotari-btn" id="kotari-upload-btn">\u2B06 Upload Files</button>
       </div>
       <div class="kotari-drop-hint">Tip: drag files or whole folders into this panel to upload.</div>
@@ -951,6 +967,53 @@ function bindEvents() {
     });
   };
 
+  // ---- Clipboard: cut / copy / paste ----
+  const cutBtn = rootEl.querySelector("#kotari-cut");
+  if (cutBtn) cutBtn.onclick = () => {
+    if (state.selectedItems.size === 0) return;
+    state.clipboard = {
+      mode: "cut",
+      paths: [...state.selectedItems].map((n) => state.currentPath + "/" + n),
+    };
+    setStatus(`Cut ${state.clipboard.paths.length} item(s) — navigate to target folder and Paste`, "success");
+    render();
+  };
+
+  const copyBtn = rootEl.querySelector("#kotari-copy");
+  if (copyBtn) copyBtn.onclick = () => {
+    if (state.selectedItems.size === 0) return;
+    state.clipboard = {
+      mode: "copy",
+      paths: [...state.selectedItems].map((n) => state.currentPath + "/" + n),
+    };
+    setStatus(`Copied ${state.clipboard.paths.length} item(s) — navigate to target folder and Paste`, "success");
+    render();
+  };
+
+  const pasteBtn = rootEl.querySelector("#kotari-paste");
+  if (pasteBtn) pasteBtn.onclick = async () => {
+    const cb = state.clipboard;
+    if (!cb || !cb.paths || cb.paths.length === 0) return;
+    const mode = cb.mode;
+    setStatus(`Pasting ${cb.paths.length} item(s)...`);
+    const result = await doCopy(cb.paths, state.currentPath, mode);
+    if (result.error) {
+      setStatus(result.error, "error");
+      return;
+    }
+    const ok = result.succeeded?.length || 0;
+    const skip = result.skipped?.length || 0;
+    const err = result.errors?.length || 0;
+    // Cut clears the clipboard after a successful paste; copy keeps it.
+    if (mode === "cut" && ok > 0) state.clipboard = null;
+    let msg = `${mode === "cut" ? "Moved" : "Copied"} ${ok} item(s)`;
+    if (skip) msg += `, skipped ${skip} (name already exists)`;
+    if (err) msg += `, ${err} failed`;
+    await browse(state.currentPath);
+    setStatus(msg, skip || err ? "error" : "success");
+    fetchDiskUsage().then(render);
+  };
+
   // Download selected (files and/or whole folders) as one zip
   const downloadSelBtn = rootEl.querySelector("#kotari-download-sel");
   if (downloadSelBtn) downloadSelBtn.onclick = async () => {
@@ -1002,9 +1065,13 @@ function bindEvents() {
       if (cb.checked) state.selectedItems.add(name);
       else state.selectedItems.delete(name);
       cb.closest(".kotari-file-item").classList.toggle("selected", cb.checked);
-      // Refresh only the "Download Selected" button label
+      // Refresh selection-dependent controls without a full re-render
       const btn = rootEl.querySelector("#kotari-download-sel");
+      const cutB = rootEl.querySelector("#kotari-cut");
+      const copyB = rootEl.querySelector("#kotari-copy");
       const n = state.selectedItems.size;
+      if (cutB) cutB.disabled = n === 0;
+      if (copyB) copyB.disabled = n === 0;
       if (n > 0) {
         if (!btn) {
           render();

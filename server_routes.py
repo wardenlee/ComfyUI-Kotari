@@ -54,6 +54,7 @@ def _default_shortcuts():
         {"label": "Output", "path": folder_paths.get_output_directory()},
         {"label": "Input", "path": folder_paths.get_input_directory()},
         {"label": "Custom Nodes", "path": os.path.join(base, "custom_nodes")},
+        {"label": "Workflows", "path": "/tmp/code/comfyui_user/default/workflows"},
     ]
 
 
@@ -343,6 +344,70 @@ async def kotari_move(request):
         return web.json_response({"ok": True, "destination": dst})
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
+
+
+# ---------------------------------------------------------------------------
+# POST /kotari/copy  {sources: [...], destination, mode: "copy"|"cut"}
+# Copy (or move, when mode="cut") one or more files/folders into destination.
+# Existing names are skipped (never overwritten) and reported back so the UI
+# can warn the user. Cut uses move; copy uses copy2/copytree.
+# ---------------------------------------------------------------------------
+
+@routes.post("/kotari/copy")
+async def kotari_copy(request):
+    data = await request.json()
+    mode = data.get("mode", "copy")
+    if mode not in ("copy", "cut"):
+        mode = "copy"
+    sources = data.get("sources", None)
+    # Backwards-compatible single-source form: {source, destination}
+    if sources is None:
+        single = data.get("source", "")
+        sources = [single] if single else []
+    if not isinstance(sources, list) or not sources:
+        return web.json_response({"error": "sources required"}, status=400)
+
+    dest_dir = _safe_path(data.get("destination", ""))
+    if not os.path.isdir(dest_dir):
+        return web.json_response({"error": "Destination is not a directory"}, status=404)
+
+    succeeded = []
+    skipped = []   # name collisions — not overwritten
+    errors = []
+
+    for raw in sources:
+        src = _safe_path(str(raw))
+        name = os.path.basename(src.rstrip("\\/"))
+        if not name:
+            errors.append({"source": str(raw), "error": "invalid source name"})
+            continue
+        if not os.path.exists(src):
+            errors.append({"source": src, "error": "source does not exist"})
+            continue
+
+        dst = os.path.join(dest_dir, name)
+        if os.path.exists(dst):
+            skipped.append({"name": name, "reason": "already exists"})
+            continue
+
+        try:
+            if mode == "cut":
+                shutil.move(src, dst)
+            elif os.path.isdir(src):
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+            succeeded.append({"name": name, "path": dst})
+        except Exception as e:
+            errors.append({"source": src, "error": str(e)})
+
+    return web.json_response({
+        "ok": True,
+        "mode": mode,
+        "succeeded": succeeded,
+        "skipped": skipped,
+        "errors": errors,
+    })
 
 
 # ---------------------------------------------------------------------------
